@@ -330,3 +330,179 @@ bool encoder_update_user(uint8_t index, bool clockwise) {
 
     return true;
 }
+
+#ifdef OLED_ENABLE
+oled_rotation_t oled_init_user(oled_rotation_t rotation) {
+    return OLED_ROTATION_270;
+}
+
+static void draw_speedometer_pixel(uint8_t x, uint8_t y, bool on) {
+    oled_write_pixel(x, y, on);
+    oled_write_pixel(x, y + 1, on);
+}
+
+static void draw_speedometer_line(uint8_t x0, uint8_t y0, uint8_t x1, uint8_t y1, bool on) {
+    int16_t dx  = x1 > x0 ? x1 - x0 : x0 - x1;
+    int16_t sx  = x0 < x1 ? 1 : -1;
+    int16_t dy  = -(y1 > y0 ? y1 - y0 : y0 - y1);
+    int16_t sy  = y0 < y1 ? 1 : -1;
+    int16_t err = dx + dy;
+
+    while (true) {
+        draw_speedometer_pixel(x0, y0, on);
+        if (x0 == x1 && y0 == y1) {
+            break;
+        }
+
+        int16_t twice_err = 2 * err;
+        if (twice_err >= dy) {
+            err += dy;
+            x0 += sx;
+        }
+        if (twice_err <= dx) {
+            err += dx;
+            y0 += sy;
+        }
+    }
+}
+
+static uint8_t speedometer_arc_height(uint8_t x) {
+    if (x <= 15) {
+        int16_t dx = 15 - x;
+        return 14 * (196 - dx * dx) / 196;
+    }
+
+    uint8_t dx = x - 15;
+    return dx >= 7 ? 13 : 14 - (dx * dx) / 49;
+}
+
+static void draw_wpm_speedometer(uint8_t wpm) {
+    enum {
+        CENTER_X = 15,
+        CENTER_Y = 100,
+        MAX_WPM  = 120,
+    };
+    static bool    initialized;
+    static uint8_t previous_wpm;
+    static uint8_t previous_tip_x;
+    static uint8_t previous_tip_y;
+
+    if (wpm > MAX_WPM) {
+        wpm = MAX_WPM;
+    }
+    if (initialized && wpm == previous_wpm) {
+        return;
+    }
+
+    uint8_t tip_x = 1 + (wpm * 28) / MAX_WPM;
+    uint8_t tip_y = CENTER_Y - speedometer_arc_height(tip_x);
+
+    if (initialized) {
+        draw_speedometer_line(CENTER_X, CENTER_Y, previous_tip_x, previous_tip_y, false);
+    }
+
+    for (uint8_t x = 1; x <= 29; x++) {
+        draw_speedometer_pixel(x, CENTER_Y - speedometer_arc_height(x), true);
+    }
+
+    static const uint8_t tick_x[]  = {1, 8, 15, 22, 29};
+    static const int8_t  tick_dx[] = {-1, -1, 0, 1, 1};
+    static const int8_t  tick_dy[] = {-1, -2, -3, -2, -1};
+    for (uint8_t i = 0; i < ARRAY_SIZE(tick_x); i++) {
+        uint8_t x = tick_x[i];
+        uint8_t y = CENTER_Y - speedometer_arc_height(x);
+        draw_speedometer_line(x, y, x + tick_dx[i], y + tick_dy[i], true);
+    }
+
+    draw_speedometer_line(CENTER_X, CENTER_Y, tip_x, tip_y, true);
+    oled_write_pixel(CENTER_X, CENTER_Y, true);
+    oled_write_pixel(CENTER_X - 1, CENTER_Y, true);
+    oled_write_pixel(CENTER_X + 1, CENTER_Y, true);
+    oled_write_pixel(CENTER_X, CENTER_Y - 1, true);
+
+    previous_tip_x = tip_x;
+    previous_tip_y = tip_y;
+    previous_wpm  = wpm;
+    initialized    = true;
+}
+
+static void print_slave_status_narrow(void) {
+    // LINE COST: this panel is 5 chars wide, and a word that exactly
+    // fills a line eats an extra blank line under oled_write_ln_P() --
+    // the cursor wraps to the next line, and the driver's page-advance
+    // then clears it as the "rest of the current" line. So every name
+    // below is either 5 chars or ends in an explicit '\n'. Break this
+    // and the screen comes up one line short: text below shifts up and
+    // the last line stays stale (the framebuffer is only cleared at init).
+    oled_write_ln_P(PSTR("LYOUT"), false);
+    switch (get_highest_layer(layer_state | default_layer_state)) {
+        case _QWERTY:
+            oled_write_ln_P(PSTR("Qwrty"), false);
+            break;
+        case _COLEMAK:
+            oled_write_ln_P(PSTR("Clmk\n"), false);
+            break;
+        case _GAME:
+            oled_write_ln_P(PSTR("Game\n"), false);
+            break;
+        default:
+            oled_write_ln_P(PSTR("Mod\n"), false);
+            break;
+    }
+    oled_write_ln_P(PSTR("LAYER"), false);
+    switch (get_highest_layer(layer_state)) {
+        case _QWERTY:
+        case _COLEMAK:
+        case _GAME:
+            oled_write_ln_P(PSTR("Base\n"), false);
+            break;
+        case _LOWER:
+            oled_write_ln_P(PSTR("Symbl"), false);
+            break;
+        case _RAISE:
+            oled_write_ln_P(PSTR("Mod\n"), false);
+            break;
+        case _ADJUST:
+            oled_write_ln_P(PSTR("Adjst"), false);
+            break;
+        case _MOUSE:
+            oled_write_ln_P(PSTR("Mouse"), false);
+            break;
+        default:
+            oled_write_ln_P(PSTR("Undef"), false);
+    }
+    oled_write_ln_P(PSTR("\n"), false);
+
+    uint8_t wpm = get_current_wpm();
+    char    wpm_str[4];
+    if (wpm > 120) {
+        wpm = 120;
+    }
+    wpm_str[0] = '0' + wpm / 100;
+    wpm_str[1] = '0' + (wpm / 10) % 10;
+    wpm_str[2] = '0' + wpm % 10;
+    wpm_str[3] = '\0';
+
+    draw_wpm_speedometer(wpm);
+    oled_set_cursor(1, 13);
+    oled_write(wpm_str, false);
+}
+
+static void print_status_narrow(void) {
+    oled_write_P(PSTR("\n\n"), false);
+    led_t led_usb_state = host_keyboard_led_state();
+    oled_write_ln_P(PSTR("CPSLK"), led_usb_state.caps_lock);
+    oled_write_ln_P(PSTR("CRRCT"), autocorrect_is_enabled());
+    oled_write_ln_P(PSTR("SHIFT"), get_autoshift_state());
+    oled_write_ln_P(PSTR("MAC"), keymap_config.swap_lctl_lgui);
+}
+
+bool oled_task_user(void) {
+    if (is_keyboard_master()) {
+        print_status_narrow();
+    } else {
+        print_slave_status_narrow();
+    }
+    return true;
+}
+#endif
